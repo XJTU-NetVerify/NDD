@@ -56,7 +56,7 @@ public class NDD {
     /**
      * Size of operation caches (not, and, or).
      */
-    private static int CACHE_SIZE = 10000;
+    private static int CACHE_SIZE = 131_072;
 
     /**
      * The node table (node storage and unique table).
@@ -656,7 +656,11 @@ public class NDD {
     }
 
     private static int labelOrTo(int current, int add, int field) {
-        return backendForField(field).orTo(current, add);
+        LabelBackend backend = backendForField(field);
+        int result = backend.ref(backend.or(current, add));
+        backend.deref(current);
+        backend.deref(add);
+        return result;
     }
 
     private static int labelAndTo(int current, int other, int field) {
@@ -770,6 +774,7 @@ public class NDD {
         }
         if (size == 1 && isUniverseEdgeLabel(field, stackLabels[frameStart])) {
             int target = stackTargets[frameStart];
+            derefLabel(field, stackLabels[frameStart]);
             stackTop = frameStart;
             return target;
         }
@@ -1048,89 +1053,90 @@ public class NDD {
     }
 
     /**
-     * Recursive or: same-field nodes merge edges and subtract overlaps; different fields take earlier field.
+     * OR uses the common partition on the overlap and preserves each operand on
+     * the part of its domain not covered by the other operand.
      */
     private static int orRec(int a, int b) {
         if (isTrue(a) || isFalse(b)) return a;
         if (isFalse(a) || isTrue(b) || a == b) return b;
-
         if (orCache.getEntry(a, b)) return orCache.result;
-        // Recursive calls overwrite orCache.hashValue, so keep this call's slot.
         int cacheSlot = orCache.hashValue;
 
         int frameStart = stackTop;
-
-        int aField = nodeTable.getField(a);
+        int field = nodeTable.getField(a);
         int bField = nodeTable.getField(b);
-
-        if (aField == bField) {
-            int aCount = nodeTable.getEdgeCount(a);
-            int bCount = nodeTable.getEdgeCount(b);
-
-            IntIntMap resA = new IntIntMap(aCount);
-            IntIntMap resB = new IntIntMap(bCount);
-
-            for (int i = 0; i < aCount; i++) {
-                resA.put(nodeTable.getEdgeTarget(a, i),
-                        refLabel(aField, nodeTable.getEdgeLabel(a, i)));
-            }
-            for (int i = 0; i < bCount; i++) {
-                resB.put(nodeTable.getEdgeTarget(b, i),
-                        refLabel(aField, nodeTable.getEdgeLabel(b, i)));
-            }
-
-            for (int i = 0; i < aCount; i++) {
-                int aTarget = nodeTable.getEdgeTarget(a, i);
-                int aLabel = nodeTable.getEdgeLabel(a, i);
-                for (int j = 0; j < bCount; j++) {
-                    int bTarget = nodeTable.getEdgeTarget(b, j);
-                    int bLabel = nodeTable.getEdgeLabel(b, j);
-                    int intersect = refLabel(aField, labelAnd(aField, aLabel, bLabel));
-                    if (intersect != 0) {
-                        int ra = resA.get(aTarget);
-                        resA.put(aTarget, labelDiffTo(ra, intersect, aField));
-                        int rb = resB.get(bTarget);
-                        resB.put(bTarget, labelDiffTo(rb, intersect, aField));
-                        int sub = orRec(aTarget, bTarget);
-                        edgeCollect(frameStart, aField, sub, intersect);
-                    }
-                }
-            }
-
-            final int mergeField = aField;
-            resA.forEach((key, value) -> {
-                if (value != 0) edgeCollect(frameStart, mergeField, key,
-                        refLabel(mergeField, value));
-                derefLabel(mergeField, value);
-            });
-            resB.forEach((key, value) -> {
-                if (value != 0) edgeCollect(frameStart, mergeField, key,
-                        refLabel(mergeField, value));
-                derefLabel(mergeField, value);
-            });
-            // maps are GC'd
-        } else {
-            if (aField > bField) {
-                int t = a; a = b; b = t;
-                int tf = aField; aField = bField; bField = tf;
-            }
-            int residualB = refLabel(aField, getFieldUniverseLabel(aField));
-            int aCount = nodeTable.getEdgeCount(a);
-            for (int i = 0; i < aCount; i++) {
-                int aTarget = nodeTable.getEdgeTarget(a, i);
-                int aLabel = nodeTable.getEdgeLabel(a, i);
-                residualB = labelDiffTo(residualB, aLabel, aField);
-
-                int sub = orRec(aTarget, b);
-                edgeCollect(frameStart, aField, sub, refLabel(aField, aLabel));
-            }
-            if (residualB != 0) edgeCollect(frameStart, aField, b, residualB);
+        if (field > bField) {
+            int t = a; a = b; b = t;
+            int tf = field; field = bField; bField = tf;
         }
 
-        int res = edgeFlush(frameStart, aField);
-        temporarilyProtect.add(res);
-        orCache.setEntry(cacheSlot, a, b, res);
-        return res;
+        int aCount = nodeTable.getEdgeCount(a);
+        int bCount = nodeTable.getEdgeCount(b);
+        if (field == bField && aCount == 1 && bCount == 1
+                && nodeTable.getEdgeLabel(a, 0) == nodeTable.getEdgeLabel(b, 0)) {
+            int sub = orRec(nodeTable.getEdgeTarget(a, 0), nodeTable.getEdgeTarget(b, 0));
+            edgeCollect(frameStart, field, sub, refLabel(field, nodeTable.getEdgeLabel(a, 0)));
+        } else {
+            int missingA = retainMissingDomain(a, field, aCount);
+            if (field == bField) {
+                int missingB = retainMissingDomain(b, field, bCount);
+                for (int i = 0; i < aCount; i++) {
+                    int aTarget = nodeTable.getEdgeTarget(a, i);
+                    int aLabel = nodeTable.getEdgeLabel(a, i);
+                    for (int j = 0; j < bCount; j++) {
+                        int bLabel = nodeTable.getEdgeLabel(b, j);
+                        int overlap = aLabel == bLabel ? aLabel : labelAnd(field, aLabel, bLabel);
+                        if (overlap != 0) {
+                            overlap = refLabel(field, overlap);
+                            int sub = orRec(aTarget, nodeTable.getEdgeTarget(b, j));
+                            edgeCollect(frameStart, field, sub, overlap);
+                        }
+                    }
+                    if (missingB != 0) {
+                        int onlyA = labelAnd(field, aLabel, missingB);
+                        if (onlyA != 0) edgeCollect(frameStart, field, aTarget, refLabel(field, onlyA));
+                    }
+                }
+                if (missingA != 0) {
+                    for (int j = 0; j < bCount; j++) {
+                        int onlyB = labelAnd(field, nodeTable.getEdgeLabel(b, j), missingA);
+                        if (onlyB != 0) {
+                            edgeCollect(frameStart, field, nodeTable.getEdgeTarget(b, j), refLabel(field, onlyB));
+                        }
+                    }
+                }
+                derefLabel(field, missingB);
+                derefLabel(field, missingA);
+            } else {
+                for (int i = 0; i < aCount; i++) {
+                    int sub = orRec(nodeTable.getEdgeTarget(a, i), b);
+                    edgeCollect(frameStart, field, sub, refLabel(field, nodeTable.getEdgeLabel(a, i)));
+                }
+                if (missingA != 0) edgeCollect(frameStart, field, b, missingA);
+            }
+        }
+
+        int result = edgeFlush(frameStart, field);
+        temporarilyProtect.add(result);
+        orCache.setEntry(cacheSlot, a, b, result);
+        return result;
+    }
+
+    /** Return an owned label for the union of the node's outgoing labels. */
+    private static int retainDomain(int node, int field, int count) {
+        int domain = refLabel(field, nodeTable.getEdgeLabel(node, 0));
+        for (int i = 1; i < count; i++) {
+            domain = labelOrTo(domain, refLabel(field, nodeTable.getEdgeLabel(node, i)), field);
+        }
+        return domain;
+    }
+
+    /** Return an owned label for the field values left uncovered by the node. */
+    private static int retainMissingDomain(int node, int field, int count) {
+        int domain = retainDomain(node, field, count);
+        int missing = refLabel(field, labelNot(field, domain));
+        derefLabel(field, domain);
+        return missing;
     }
 
     /**
@@ -1456,49 +1462,64 @@ public class NDD {
     }
 
     /**
-     * Number of satisfying assignments of the NDD (via conversion to BDD).
+     * Number of satisfying assignments of the NDD.
      *
      * @param ndd Root node id.
      * @return Sat count.
      */
     public static double satCount(int ndd) {
-        return satCountRec(ndd, 0, new HashMap<>(), new HashMap<>());
+        if (ndd == FALSE) return 0;
+        int[] prefixBits = new int[fieldNum + 2];
+        for (int field = 0; field <= fieldNum; field++) {
+            prefixBits[field + 1] = prefixBits[field] + pendingFieldBitNums.get(field);
+        }
+        return satCountRec(ndd, 0, prefixBits, new CountMemo(), new CountMemo[fieldNum + 1]);
     }
 
-    private static double satCountRec(int ndd, int field, Map<Long, Double> nddMemo,
-                                      Map<Long, Double> labelMemo) {
+    private static double satCountRec(int ndd, int firstField, int[] prefixBits,
+                                      CountMemo nodes, CountMemo[] labels) {
         if (ndd == FALSE) return 0;
-        if (ndd == TRUE) {
-            if (field > fieldNum) return 1;
-            double result = 1;
-            for (int f = field; f <= fieldNum; f++) {
-                result *= fieldCardinality(f);
-            }
-            return result;
-        }
-        long memoKey = (((long) ndd) << 32) ^ (field & 0xffffffffL);
-        Double cached = nddMemo.get(memoKey);
-        if (cached != null) return cached;
-        double result = 0;
-        int nddField = nodeTable.getField(ndd);
-        if (field == nddField) {
+        if (ndd == TRUE) return Math.scalb(1.0, prefixBits[fieldNum + 1] - prefixBits[firstField]);
+
+        int field = nodeTable.getField(ndd);
+        double result = nodes.get(ndd);
+        if (Double.isNaN(result)) {
+            CountMemo labelCounts = labels[field];
+            if (labelCounts == null) labels[field] = labelCounts = new CountMemo();
+            result = 0;
             int count = nodeTable.getEdgeCount(ndd);
             for (int i = 0; i < count; i++) {
-                int target = nodeTable.getEdgeTarget(ndd, i);
                 int label = nodeTable.getEdgeLabel(ndd, i);
-                long labelKey = (((long) field) << 32) ^ (label & 0xffffffffL);
-                Double cachedLabelCount = labelMemo.get(labelKey);
-                double bddSat = cachedLabelCount != null ? cachedLabelCount : labelSatCount(field, label);
-                if (cachedLabelCount == null) labelMemo.put(labelKey, bddSat);
-                double nddSat = satCountRec(target, field + 1, nddMemo, labelMemo);
-                result += bddSat * nddSat;
+                double labelCount = labelCounts.get(label);
+                if (Double.isNaN(labelCount)) {
+                    labelCount = labelSatCount(field, label);
+                    labelCounts.put(label, labelCount);
+                }
+                int target = nodeTable.getEdgeTarget(ndd, i);
+                result += labelCount * satCountRec(target, field + 1, prefixBits, nodes, labels);
             }
-        } else {
-            // Field is skipped in this NDD branch - all values valid
-            result = fieldCardinality(field) * satCountRec(ndd, field + 1, nddMemo, labelMemo);
+            // Memoize from the node's own field. Skipped-field factors depend on the caller.
+            nodes.put(ndd, result);
         }
-        nddMemo.put(memoKey, result);
-        return result;
+        return firstField == field ? result : Math.scalb(result, prefixBits[field] - prefixBits[firstField]);
+    }
+
+    private static final class CountMemo {
+        private final IntIntMap indices = new IntIntMap(16);
+        private double[] counts = new double[16];
+        private int size;
+
+        double get(int key) {
+            int index = indices.get(key);
+            return index == 0 ? Double.NaN : counts[index - 1];
+        }
+
+        void put(int key, double value) {
+            if (Double.isNaN(value)) return;
+            if (size == counts.length) counts = Arrays.copyOf(counts, size * 2);
+            counts[size] = value;
+            indices.put(key, ++size);
+        }
     }
 
     /**
@@ -2256,7 +2277,7 @@ public class NDD {
     public static int exist(int a, int field) {
         validateField(field);
         temporarilyProtect.clear();
-        int res = existRec(a, field);
+        int res = existRec(a, field, new IntIntMap(16));
         runSafePointMaintenance();
         return res;
     }
@@ -2541,10 +2562,15 @@ public class NDD {
         return pendingFieldBitNums.get(field);
     }
 
-    private static int existRec(int a, int field) {
+    private static int existRec(int a, int field, IntIntMap memo) {
         if (isTerminal(a)) return a;
         int aField = nodeTable.getField(a);
         if (aField > field) return a;
+
+        // Shared descendants are visited once for this field. The zero slot
+        // means "not cached", so store node ids plus one (including FALSE).
+        int cached = memo.get(a);
+        if (cached != 0) return cached - 1;
 
         int result;
         if (aField == field) {
@@ -2557,13 +2583,14 @@ public class NDD {
             int frameStart = stackTop;
             int count = nodeTable.getEdgeCount(a);
             for (int i = 0; i < count; i++) {
-                int sub = existRec(nodeTable.getEdgeTarget(a, i), field);
+                int sub = existRec(nodeTable.getEdgeTarget(a, i), field, memo);
                 edgeCollect(frameStart, aField, sub,
                         refLabel(aField, nodeTable.getEdgeLabel(a, i)));
             }
             result = edgeFlush(frameStart, aField);
         }
         temporarilyProtect.add(result);
+        memo.put(a, result + 1);
         return result;
     }
 

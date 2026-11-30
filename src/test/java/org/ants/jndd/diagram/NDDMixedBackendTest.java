@@ -95,6 +95,64 @@ class NDDMixedBackendTest {
         assertEquals(created, NDD.getLabelTotalCreated());
     }
 
+    @Test
+    void countReusesSuffixReachedWithDifferentSkippedFields() {
+        NDD.initNDD(1024, 1024, 128);
+        int x = NDD.declareField(2, NDD.LabelMode.BDD);
+        int y = NDD.declareField(3, NDD.LabelMode.BITSET);
+        int z = NDD.declareField(2, NDD.LabelMode.ZDD);
+        NDD.declareField(1, NDD.LabelMode.COMPLEMENTED_BDD);
+        NDD.generateFields();
+
+        int suffix = NDD.getVar(z, 0);
+        int viaY = NDD.ref(NDD.and(NDD.getVar(y, 0), suffix));
+        int direct = NDD.ref(NDD.and(NDD.getVar(x, 0), suffix));
+        int indirect = NDD.ref(NDD.and(NDD.getNotVar(x, 0), viaY));
+        assertEquals(96.0, NDD.satCount(NDD.or(direct, indirect)));
+        NDD.deref(indirect);
+        NDD.deref(direct);
+        NDD.deref(viaY);
+    }
+
+    @Test
+    void unionKeepsOverlapsAndResidualsAcrossGcAndProjection() {
+        for (NDD.LabelMode mode : NDD.LabelMode.values()) {
+            NDD.initNDD(1024, 1024, 128);
+            int x = NDD.declareField(2, mode);
+            int y = NDD.declareField(2, NDD.LabelMode.BDD);
+            int z = NDD.declareField(1, NDD.LabelMode.COMPLEMENTED_BDD);
+            NDD.generateFields();
+            int zero = NDD.ref(twoBitValue(x, 0));
+            int left = NDD.ref(NDD.or(NDD.and(NDD.getVar(x, 0), NDD.getVar(y, 0)),
+                    NDD.and(zero, NDD.getVar(z, 0))));
+            int right = NDD.ref(NDD.or(NDD.and(NDD.getVar(x, 1), NDD.getVar(y, 1)),
+                    NDD.and(zero, NDD.getNotVar(z, 0))));
+            int union = NDD.ref(NDD.or(left, right));
+            int projected = NDD.ref(NDD.exist(union, z));
+            NDD.gc();
+            NDD.gcLabelEngine();
+            assertEquals(union, NDD.or(right, left));
+            for (int xv = 0; xv < 4; xv++) {
+                for (int yv = 0; yv < 4; yv++) {
+                    boolean expected = xv == 0 || ((xv & 2) != 0 && (yv & 2) != 0)
+                            || ((xv & 1) != 0 && (yv & 1) != 0);
+                    int atXY = NDD.restrict(NDD.restrict(union, x, (long) xv), y, (long) yv);
+                    int projection = NDD.restrict(NDD.restrict(projected, x, (long) xv), y, (long) yv);
+                    for (int zv = 0; zv < 2; zv++) {
+                        assertEquals(expected ? NDD.getTrue() : NDD.getFalse(),
+                                NDD.restrict(atXY, z, (long) zv), mode.toString());
+                    }
+                    assertEquals(expected ? NDD.getTrue() : NDD.getFalse(), projection, mode.toString());
+                }
+            }
+            NDD.deref(projected);
+            NDD.deref(union);
+            NDD.deref(right);
+            NDD.deref(left);
+            NDD.deref(zero);
+        }
+    }
+
     private int mixedSingleton() {
         int result = twoBitValue(bddTwo, 1);
         result = NDD.and(result, fieldValue(zddThree, 3, 5));
