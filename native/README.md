@@ -90,6 +90,7 @@ exposed and cannot be passed to the legacy int API. Both Java implementations ca
 coexist; only one native engine may be active per process.
 
 `applyBatch(op,left,right)` submits the entire batch in one top-level RUN.
+`ite(condition, high, low)` uses one admission and returns an owned root.
 `reduce(AND|OR,LEFT_FOLD|BALANCED_TREE,...)` returns one root. Empty AND is TRUE;
 empty OR is FALSE. Java and C public admission are serialized; task layers share
 one Lace pool. Java threads do not create another native worker pool.
@@ -107,8 +108,9 @@ LSB-first label order and its shared creation-number variable pool. Public bit
 indices remain MSB-first. The default remains `false`; historical N-Queens
 results use that default. Variable order changes diagram size and performance,
 so comparisons must record it. Scalar apply, negation and existential
-abstraction can use terminal and cache results directly at admission. Other
-calls enter Lace. A cache miss can be counted both by admission and recursion.
+abstraction resolve terminal and cached cases at admission. Eligible one-bit
+BDD operations can run on the caller. A cache miss can be counted both by
+admission and recursion.
 
 Adapters can use `nodeCount` for reachable outer nodes, including terminals.
 It preserves diagram allocation and collection counters. `snapshot` returns
@@ -132,15 +134,21 @@ can lose precision; large domains can overflow to positive infinity.
 
 - Canonical nodes store sorted contiguous `(label,target)` edges. Equal targets
   are merged, empty edges disappear, and a universe edge removes its field node.
-  Shards grow on demand. Published objects never move; worker ID leases reduce
-  allocator locking. Cookies reject reclaimed handles and prior-engine nodes.
+  Shards grow on demand. Worker ID leases cover both fresh and recycled slots.
+  Published objects stay in place. Cookies reject reclaimed handles and prior-engine nodes.
 - AND filters empty intersections before spawning child work. OR/DIFF compute
   local intersections and residual coverage, then normalize in the parent.
   Apply uses two direct branches for a one-bit field when neither branch would
   spawn. Two single edges carrying the same label recurse on their targets once.
+  A single edge in the earlier field recurses on its target directly. ITE can
+  construct its outer node directly when the selector tests a single field and
+  both branches start in later fields.
   Existential abstraction recurses and performs deterministic child OR reduction.
   When every field is one bit and the traversal uses no task splits, each call
   memoizes all visited input nodes so shared descendants are processed once.
+  With plain one-bit BDD labels and no child splits, scalar AND, OR, difference,
+  ITE, and existential abstraction can run on the admitted caller. Deeper
+  diagrams use the dedicated Lace stacks.
   Only actual task splits consume NDD fork depth: deep sequential paths can still
   expose parallel work. Bounded binary splits avoid unbounded pending tasks.
 - Labels use a checked recursive apply adapter: plain C BDD nodes have no

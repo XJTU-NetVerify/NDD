@@ -60,6 +60,34 @@ static void single_bit_apply(unsigned workers, pndd_backend backend) {
     assert(pndd_nodecount(e, u) == 4);
     pndd_close(e);
 }
+static void caller_apply_and_lace_batch(unsigned workers) {
+    pndd_field fields[] = {{1, PNDD_BDD}, {1, PNDD_BDD}};
+    pndd_config config = pndd_default_config();
+    config.workers = workers;
+    config.gc_interval = 0;
+    pndd_engine *e = pndd_open(&config, fields, 2);
+    assert(e);
+    pndd_handle a = pndd_literal(e, 0, 0, 1), b = pndd_literal(e, 1, 0, 1);
+    uint64_t runs = pndd_get_stats(e).external_runs;
+    pndd_handle scalar = pndd_apply(e, PNDD_OR, a, b), batch;
+    assert(pndd_get_stats(e).external_runs == runs);
+    assert(pndd_apply_batch(e, PNDD_OR, &a, &b, 1, &batch));
+    assert(batch == scalar);
+    assert(pndd_get_stats(e).external_runs == runs + 1);
+    unsigned char mask;
+    assert(pndd_reachable(e, &scalar, 1, &b, 1, &mask) && mask);
+    assert(pndd_release(e, batch) && pndd_release(e, scalar));
+    assert(pndd_collect(e));
+    pndd_handle replacement = pndd_apply(e, PNDD_OR, a, b);
+    assert(replacement != scalar && pndd_satcount(e, replacement) == 3);
+    assert(pndd_nodecount(e, scalar) == SIZE_MAX);
+    pndd_handle one = pndd_constant(e, 1), choice = pndd_ite(e, a, one, b);
+    assert(choice == replacement);
+    assert(pndd_release(e, choice) && pndd_release(e, one));
+    assert(pndd_release(e, replacement));
+    assert(pndd_release(e, a) && pndd_release(e, b));
+    pndd_close(e);
+}
 static int bool_op(int op, int a, int b) {
     switch (op) { case PNDD_AND: return a && b; case PNDD_OR: return a || b; case PNDD_DIFF: return a && !b; case PNDD_XOR: return a != b; case PNDD_IMP: return !a || b; case PNDD_EQUIV: return a == b; case PNDD_NAND: return !(a && b); default: return !(a || b); }
 }
@@ -93,6 +121,16 @@ static void exercise(unsigned workers, int mixed, pndd_backend backend) {
         }
         ++size;
         if (i % 11 == 0) assert(pndd_collect(e));
+    }
+    for (size_t i = 0; i < 12; ++i) {
+        size_t c = i, h = i + 11, l = i + 23;
+        pndd_handle selected = pndd_ite(e, roots[c], roots[h], roots[l]);
+        assert(selected != PNDD_INVALID);
+        for (unsigned v = 0; v < 64; ++v) {
+            uint64_t values[] = {v & 3, (v >> 2) & 1, (v >> 3) & 3, (v >> 5) & 1};
+            assert(pndd_evaluate(e, selected, values, 4) == (truth[c][v] ? truth[h][v] : truth[l][v]));
+        }
+        assert(pndd_release(e, selected));
     }
     for (unsigned f = 0; f < 4; ++f) {
         pndd_handle x = pndd_exist(e, roots[size - 1], f); assert(x != PNDD_INVALID);
@@ -331,6 +369,7 @@ int main(int argc, char **argv) {
         exercise(workers, 0, (pndd_backend)backend);
         single_bit_apply(workers, (pndd_backend)backend);
     }
+    caller_apply_and_lace_batch(workers);
     exercise(workers, 1, PNDD_BDD);
     pndd_field invalid = {8, PNDD_BITSET}; assert(!pndd_open(NULL, &invalid, 1));
     const unsigned expected[] = {0, 1, 0, 0, 2, 10, 4, 40, 92};

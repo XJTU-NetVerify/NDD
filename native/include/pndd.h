@@ -36,6 +36,7 @@ pndd_handle pndd_constant(pndd_engine *, int);
 pndd_handle pndd_literal(pndd_engine *, uint32_t field, uint32_t bit, int positive);
 pndd_handle pndd_value(pndd_engine *, uint32_t field, uint64_t value);
 pndd_handle pndd_apply(pndd_engine *, pndd_op, pndd_handle, pndd_handle);
+pndd_handle pndd_ite(pndd_engine *, pndd_handle condition, pndd_handle high, pndd_handle low);
 pndd_handle pndd_not(pndd_engine *, pndd_handle);
 pndd_handle pndd_exist(pndd_engine *, pndd_handle, uint32_t field);
 pndd_handle pndd_retain(pndd_engine *, pndd_handle);

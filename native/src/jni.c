@@ -34,6 +34,10 @@ JNIEXPORT jlong JNICALL FN(constantNative)(JNIEnv *env, jclass cls, jlong e, jbo
 JNIEXPORT jlong JNICALL FN(literalNative)(JNIEnv *env, jclass cls, jlong e, jint f, jint bit, jboolean positive) { (void)cls; return checked(env, engine(e), pndd_literal(engine(e), f, bit, positive)); }
 JNIEXPORT jlong JNICALL FN(valueNative)(JNIEnv *env, jclass cls, jlong e, jint f, jlong value) { (void)cls; return checked(env, engine(e), pndd_value(engine(e), f, (uint64_t)value)); }
 JNIEXPORT jlong JNICALL FN(applyNative)(JNIEnv *env, jclass cls, jlong e, jint op, jlong a, jlong b) { (void)cls; return checked(env, engine(e), pndd_apply(engine(e), op, (uint64_t)a, (uint64_t)b)); }
+JNIEXPORT jlong JNICALL FN(iteNative)(JNIEnv *env, jclass cls, jlong e, jlong c, jlong h, jlong l) {
+    (void)cls;
+    return checked(env, engine(e), pndd_ite(engine(e), (uint64_t)c, (uint64_t)h, (uint64_t)l));
+}
 JNIEXPORT jlong JNICALL FN(notNative)(JNIEnv *env, jclass cls, jlong e, jlong a) { (void)cls; return checked(env, engine(e), pndd_not(engine(e), (uint64_t)a)); }
 JNIEXPORT jlong JNICALL FN(existNative)(JNIEnv *env, jclass cls, jlong e, jlong a, jint f) { (void)cls; return checked(env, engine(e), pndd_exist(engine(e), (uint64_t)a, f)); }
 JNIEXPORT jlong JNICALL FN(retainNative)(JNIEnv *env, jclass cls, jlong e, jlong a) { (void)cls; return checked(env, engine(e), pndd_retain(engine(e), (uint64_t)a)); }

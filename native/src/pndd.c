@@ -34,6 +34,9 @@ typedef struct {
 #define INVALID_ID UINT32_MAX
 #define LABEL_BITS UINT32_MAX
 #define LOCAL_CACHE_ENTRIES 16384
+#define NODE_ID_LEASE 32
+/* Deeper diagrams use the dedicated Lace stack rather than the JNI caller's stack. */
+#define CALLER_BIT_MAX_FIELDS 4096
 
 typedef struct { uint64_t label; uint32_t target; } Edge;
 typedef struct Node {
@@ -94,10 +97,13 @@ typedef struct {
     pndd_field spec;
     uint32_t start;
     uint64_t universe;
+    uint64_t bit_labels[2];
     uint32_t *literals;
 } Field;
 typedef struct { uint64_t label; uint32_t a, b, target; } Job;
 typedef struct { _Alignas(64) uint64_t hits, misses, nodes_live, nodes_created, labels_live, labels_created, merge_ns; size_t credit; uint32_t node_next, node_end, cookie_next; char padding[180];
+    uint32_t recycled_ids[NODE_ID_LEASE];
+    unsigned recycled_count;
 #ifdef PNDD_NODE_SLABS
     Node *node_cells;
 #endif
@@ -117,11 +123,12 @@ struct pndd_engine {
     size_t field_count;
     Field fields[PNDD_MAX_FIELDS];
     uint32_t widths[4];
-    int sylvan, pending_gc, single_bit_fields;
+    int sylvan, pending_gc, single_bit_fields, caller_bit_ops;
     _Atomic(Node **) node_blocks[BLOCKS];
     _Atomic(Label **) label_blocks[BLOCKS];
     uint32_t node_high, label_high;
     uint32_t *free_nodes, *free_labels;
+    size_t free_node_capacity, free_label_capacity;
     size_t free_node_count, free_label_count;
     NodeSlab *node_slabs;
     Node *free_node_cells;
@@ -200,6 +207,9 @@ void pndd_sylvan_node_created(void) {
 static pthread_mutex_t admission = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t cookies = 1;
 static const char *open_error = "No active native engine";
+/* A scalar caller can borrow worker zero's scratch while holding admission and
+ * between Lace tasks. Workers never observe this thread-local flag. */
+static _Thread_local int caller_scratch;
 
 static uint64_t now_ns(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
@@ -307,13 +317,19 @@ static Node *allocate_node(size_t edges) {
 #endif
     return allocate(sizeof(Node) + edges * sizeof(Edge));
 }
+#ifdef PNDD_NODE_SLABS
+static void recycle_node_cell(Node *n) {
+    memcpy(n, &G->free_node_cells, sizeof(Node *));
+    G->free_node_cells = n;
+}
+#endif
 static void deallocate_node(Node *n) {
     if (!n) return;
 #ifdef PNDD_NODE_SLABS
     if (n->count <= 1) {
         /* Failure cleanup may run on multiple workers as well as during GC. */
         pthread_mutex_lock(&G->allocation);
-        memcpy(n, &G->free_node_cells, sizeof(Node *)); G->free_node_cells = n;
+        recycle_node_cell(n);
         pthread_mutex_unlock(&G->allocation); return;
     }
 #endif
@@ -343,6 +359,7 @@ static void root_push(RootFrame *r, uint32_t field, void *values, size_t stride,
 }
 static void root_pop(RootFrame *r) { G->roots[lace_get_worker()->worker].head = r->previous; }
 static WorkerStats *worker_stats(void) {
+    if (caller_scratch) return &G->worker_stats[0];
     WorkerP *worker = lace_get_worker();
     return worker ? &G->worker_stats[worker->worker] : NULL;
 }
@@ -570,12 +587,25 @@ static uint32_t publish_node(Node *n) {
     WorkerStats *stats = worker_stats(); uint32_t id; uint64_t cookie;
     if (stats && stats->node_next < stats->node_end) {
         id = stats->node_next++; cookie = stats->cookie_next++;
+    } else if (stats && stats->recycled_count) {
+        id = stats->recycled_ids[--stats->recycled_count]; cookie = stats->cookie_next++;
     } else {
         pthread_mutex_lock(&G->allocation);
         if (G->free_node_count) {
-            id = G->free_nodes[--G->free_node_count]; cookie = atomic_fetch_add(&cookies, 1);
+            unsigned take = 1;
+            if (stats) take = G->free_node_count < NODE_ID_LEASE ? (unsigned)G->free_node_count : NODE_ID_LEASE;
+            cookie = atomic_fetch_add(&cookies, take);
+            if (cookie > UINT32_MAX - take) { pthread_mutex_unlock(&G->allocation); fail(1); return INVALID_ID; }
+            id = G->free_nodes[--G->free_node_count];
+            if (stats) {
+                stats->recycled_count = take - 1;
+                stats->cookie_next = (uint32_t)cookie + 1;
+                G->free_node_count -= take - 1;
+                memcpy(stats->recycled_ids, G->free_nodes + G->free_node_count,
+                       (take - 1) * sizeof(*stats->recycled_ids));
+            }
         } else {
-            unsigned take = stats ? 32 : 1; id = G->node_high;
+            unsigned take = stats ? NODE_ID_LEASE : 1; id = G->node_high;
             if (id > BLOCK * BLOCKS - take) { pthread_mutex_unlock(&G->allocation); fail(1); return INVALID_ID; }
             cookie = atomic_fetch_add(&cookies, take);
             if (cookie > UINT32_MAX - take) { pthread_mutex_unlock(&G->allocation); fail(1); return INVALID_ID; }
@@ -853,6 +883,30 @@ static int compare_edges(const void *a, const void *b) {
     uint32_t x = ((const Edge *)a)->target, y = ((const Edge *)b)->target;
     return x < y ? -1 : x > y;
 }
+/* The caller supplies nonempty canonical edges, sorted by distinct target. */
+static uint32_t intern_node(uint32_t field, const Edge *edges, size_t count) {
+    uint64_t h = mix(field);
+    for (size_t i = 0; i < count; ++i) h = mix(h ^ mix(edges[i].label) ^ edges[i].target);
+    Unique *u = &G->node_unique[h % SHARDS]; measured_lock(&u->lock, 2);
+    size_t bucket = (h / SHARDS) & (u->size - 1);
+    for (uint32_t id = u->buckets[bucket]; id; id = node(id)->next) {
+        Node *n = node(id);
+        if (n->hash != h || n->field != field || n->count != count) continue;
+        size_t i = 0;
+        for (; i < count && n->edges[i].target == edges[i].target && n->edges[i].label == edges[i].label; ++i) {}
+        if (i == count) { spin_unlock(&u->lock); return id; }
+    }
+    if (!grow_unique(u, 0)) { spin_unlock(&u->lock); return INVALID_ID; }
+    bucket = (h / SHARDS) & (u->size - 1);
+    Node *n = allocate_node(count);
+    uint32_t id = INVALID_ID;
+    if (n) {
+        n->hash = h; n->field = field; n->count = (uint32_t)count; n->next = u->buckets[bucket];
+        memcpy(n->edges, edges, count * sizeof(Edge)); id = publish_node(n);
+        if (id != INVALID_ID) { u->buckets[bucket] = id; ++u->count; } else deallocate_node(n);
+    }
+    spin_unlock(&u->lock); return id;
+}
 static uint32_t make_node(uint32_t field, Edge *edges, size_t count) {
     if (atomic_load(&G->failure)) return INVALID_ID;
     size_t kept = 0;
@@ -879,27 +933,18 @@ static uint32_t make_node(uint32_t field, Edge *edges, size_t count) {
     if (out == 1 && edges[0].label == G->fields[field].universe) {
         uint32_t target = edges[0].target; root_pop(&roots); return target;
     }
-    uint64_t h = mix(field);
-    for (size_t i = 0; i < out; ++i) h = mix(h ^ mix(edges[i].label) ^ edges[i].target);
-    Unique *u = &G->node_unique[h % SHARDS]; measured_lock(&u->lock, 2);
-    size_t bucket = (h / SHARDS) & (u->size - 1);
-    for (uint32_t id = u->buckets[bucket]; id; id = node(id)->next) {
-        Node *n = node(id);
-        if (n->hash != h || n->field != field || n->count != out) continue;
-        size_t i = 0; for (; i < out && n->edges[i].target == edges[i].target && n->edges[i].label == edges[i].label; ++i) {}
-        if (i == out) { spin_unlock(&u->lock); root_pop(&roots); return id; }
-    }
-    if (!grow_unique(u, 0)) { spin_unlock(&u->lock); root_pop(&roots); return INVALID_ID; }
-    bucket = (h / SHARDS) & (u->size - 1);
-    Node *n = allocate_node(out);
-    uint32_t id = INVALID_ID;
-    if (n) {
-        n->hash = h; n->field = field; n->count = (uint32_t)out; n->next = u->buckets[bucket];
-        memcpy(n->edges, edges, out * sizeof(Edge)); id = publish_node(n);
-        if (id != INVALID_ID) { u->buckets[bucket] = id; ++u->count; } else deallocate_node(n);
-    }
-    spin_unlock(&u->lock); root_pop(&roots); return id;
+    uint32_t id = intern_node(field, edges, out);
+    root_pop(&roots); return id;
 }
+#ifdef PNDD_LEAF_APPLY
+static uint32_t make_single_edge(uint32_t field, uint64_t label, uint32_t target) {
+    if (label == PNDD_INVALID || target == INVALID_ID || atomic_load(&G->failure)) return INVALID_ID;
+    if (!label || !target) return 0;
+    if (label == G->fields[field].universe) return target;
+    Edge edge = {label, target};
+    return intern_node(field, &edge, 1);
+}
+#endif
 TASK_DECL_4(uint32_t, apply_rec, uint32_t, uint32_t, uint32_t, uint32_t);
 TASK_DECL_3(uint32_t, exist_rec, uint32_t, uint32_t, uint32_t);
 static inline void order_apply_pair(uint32_t op, uint32_t *a, uint32_t *b) {
@@ -976,14 +1021,84 @@ static uint64_t coverage(uint32_t field, const Edge *edges, size_t count) {
 }
 /* In a canonical one-bit field the only nonempty edge labels are its two
  * literals. A universe edge would already have removed the field node. */
-static void bit_targets(uint32_t id, uint32_t field, uint64_t low, uint32_t targets[2]) {
-    if (node_field(id) != field) {
+static void bit_targets(const Node *n, uint32_t id, uint32_t field, uint64_t low, uint32_t targets[2]) {
+    if (!n || n->field != field) {
         targets[0] = targets[1] = id;
         return;
     }
-    Node *n = node(id);
     targets[0] = targets[1] = 0;
     for (size_t i = 0; i < n->count; ++i) targets[n->edges[i].label != low] = n->edges[i].target;
+}
+static uint32_t make_bit_node(uint32_t field, uint32_t low, uint32_t high) {
+    if (low == INVALID_ID || high == INVALID_ID || atomic_load(&G->failure)) return INVALID_ID;
+    if (low == high) return low;
+    const uint64_t *labels = G->fields[field].bit_labels;
+    Edge edges[2];
+    if (!low || !high) {
+        edges[0] = low ? (Edge){labels[0], low} : (Edge){labels[1], high};
+        return intern_node(field, edges, 1);
+    }
+    unsigned first = low > high;
+    edges[first] = (Edge){labels[0], low};
+    edges[!first] = (Edge){labels[1], high};
+    return intern_node(field, edges, 2);
+}
+/* Caller-side apply holds admission and no Lace task is active. The shared
+ * cache stays interoperable with Lace operations without a concurrent CAS. */
+static uint32_t cached_bit_apply(size_t index, uint32_t key, uint32_t a, uint32_t b) {
+    SharedCache *slot = G->cache + index;
+#ifdef PNDD_OPTIMISTIC_CACHE
+    if ((atomic_load_explicit(&slot->stamp, memory_order_relaxed) & CACHE_KEY_MASK) == key &&
+        atomic_load_explicit(&slot->a, memory_order_relaxed) == a &&
+        atomic_load_explicit(&slot->b, memory_order_relaxed) == b) {
+        ++G->worker_stats[0].hits;
+        return (uint32_t)atomic_load_explicit(&slot->result, memory_order_relaxed);
+    }
+#else
+    if (slot->key == key && slot->a == a && slot->b == b) {
+        ++G->worker_stats[0].hits;
+        return (uint32_t)slot->result;
+    }
+#endif
+    ++G->worker_stats[0].misses;
+    return INVALID_ID;
+}
+static void cache_bit_apply(size_t index, uint32_t key, uint32_t a, uint32_t b, uint32_t result) {
+    SharedCache *slot = G->cache + index;
+#ifdef PNDD_OPTIMISTIC_CACHE
+    uint64_t version = atomic_load_explicit(&slot->stamp, memory_order_relaxed) & CACHE_VERSION_MASK;
+    if (version == CACHE_VERSION_MASK) return;
+    atomic_store_explicit(&slot->a, a, memory_order_relaxed);
+    atomic_store_explicit(&slot->b, b, memory_order_relaxed);
+    atomic_store_explicit(&slot->result, result, memory_order_relaxed);
+    atomic_store_explicit(&slot->stamp, (version + CACHE_VERSION_STEP) | key, memory_order_release);
+#else
+    *slot = (Cache){a, b, result, key};
+#endif
+}
+/* Scalar apply over one-bit plain BDD labels can only have two child jobs.
+ * No label operations or in-task collections occur on this path. */
+static uint32_t apply_bit_on_caller(uint32_t op, uint32_t a, uint32_t b) {
+    if (a == INVALID_ID || b == INVALID_ID) return INVALID_ID;
+    order_apply_pair(op, &a, &b);
+    uint32_t result = apply_terminal(op, a, b);
+    if (result != INVALID_ID) return result;
+    uint32_t key = op + 1;
+    size_t slot = cache_index(key, cache_hash(key, a, b));
+    result = cached_bit_apply(slot, key, a, b);
+    if (result != INVALID_ID) return result;
+    const Node *an = a < 2 ? NULL : node(a), *bn = b < 2 ? NULL : node(b);
+    uint32_t af = an ? an->field : (uint32_t)G->field_count;
+    uint32_t bf = bn ? bn->field : (uint32_t)G->field_count;
+    uint32_t field = af < bf ? af : bf, at[2], bt[2];
+    uint64_t label = G->fields[field].bit_labels[0];
+    bit_targets(an, a, field, label, at);
+    bit_targets(bn, b, field, label, bt);
+    uint32_t low = apply_bit_on_caller(op, at[0], bt[0]);
+    uint32_t high = apply_bit_on_caller(op, at[1], bt[1]);
+    result = make_bit_node(field, low, high);
+    if (result != INVALID_ID) cache_bit_apply(slot, key, a, b, result);
+    return result;
 }
 TASK_IMPL_4(uint32_t, apply_rec, uint32_t, op, uint32_t, a, uint32_t, b, uint32_t, depth) {
     YIELD_NEWFRAME();
@@ -1012,32 +1127,62 @@ TASK_IMPL_4(uint32_t, apply_rec, uint32_t, op, uint32_t, a, uint32_t, b, uint32_
     uint32_t af = node_field(a), bf = node_field(b), field = af < bf ? af : bf;
     Field *f = &G->fields[field];
     if (f->spec.width == 1 && (!G->config.ndd_parallel || G->config.task_threshold > 2)) {
-        uint64_t low = node(f->literals[0])->edges[0].label;
-        uint64_t high = node(f->literals[1])->edges[0].label;
         uint32_t at[2], bt[2];
-        bit_targets(a, field, low, at);
-        bit_targets(b, field, low, bt);
+        bit_targets(a < 2 ? NULL : node(a), a, field, f->bit_labels[0], at);
+        bit_targets(b < 2 ? NULL : node(b), b, field, f->bit_labels[0], bt);
         uint32_t left = CALL(apply_rec, op, at[0], bt[0], depth);
         uint32_t right = CALL(apply_rec, op, at[1], bt[1], depth);
-        Edge edges[] = {{low, left}, {high, right}};
-        result = left == right ? left : make_node(field, edges, 2);
+        result = make_bit_node(field, left, right);
         pndd_cache_put(op + 1, a, b, result);
         return (uint32_t)result;
     }
 #ifdef PNDD_LEAF_APPLY
-    if (af == bf) {
+    if (af != bf) {
+        uint32_t early = af < bf ? a : b, later = af < bf ? b : a;
+        Node *n = node(early);
+        if (n->count == 1) {
+            Edge edge = n->edges[0];
+            uint32_t child = af < bf ? CALL(apply_rec, op, edge.target, b, depth)
+                                     : CALL(apply_rec, op, a, edge.target, depth);
+            if (child == INVALID_ID) return INVALID_ID;
+            if (op == PNDD_AND || (op == PNDD_DIFF && af < bf)) {
+                result = child == edge.target ? early : make_single_edge(field, edge.label, child);
+            } else if (child == later) {
+                result = later;
+            } else {
+                uint64_t complement = labels(field, PNDD_DIFF, f->universe, edge.label);
+                Edge edges[] = {{edge.label, child}, {complement, later}};
+                result = make_node(field, edges, 2);
+            }
+            pndd_cache_put(op + 1, a, b, result);
+            return (uint32_t)result;
+        }
+    } else {
         Node *an = node(a), *bn = node(b);
         if (an->count == 1 && bn->count == 1) {
             Edge left = an->edges[0], right = bn->edges[0];
             if (left.target == right.target) {
-                Edge edge = {labels(field, op, left.label, right.label), left.target};
-                result = make_node(field, &edge, 1);
+                result = make_single_edge(field, labels(field, op, left.label, right.label), left.target);
                 pndd_cache_put(op + 1, a, b, result);
                 return (uint32_t)result;
             }
             if (left.label == right.label) {
-                Edge edge = {left.label, CALL(apply_rec, op, left.target, right.target, depth)};
-                result = make_node(field, &edge, 1);
+                uint32_t child = CALL(apply_rec, op, left.target, right.target, depth);
+                result = make_single_edge(field, left.label, child);
+                pndd_cache_put(op + 1, a, b, result);
+                return (uint32_t)result;
+            }
+            if (op == PNDD_AND) {
+                uint64_t overlap = labels(field, PNDD_AND, left.label, right.label);
+                if (overlap == PNDD_INVALID) return INVALID_ID;
+                result = 0;
+                if (overlap) {
+                    RootFrame root;
+                    root_push(&root, field, &overlap, sizeof(overlap), 1);
+                    uint32_t child = CALL(apply_rec, op, left.target, right.target, depth);
+                    result = make_single_edge(field, overlap, child);
+                    root_pop(&root);
+                }
                 pndd_cache_put(op + 1, a, b, result);
                 return (uint32_t)result;
             }
@@ -1217,8 +1362,8 @@ static int projection_grow(ProjectionMemo *memo) {
     *memo = larger;
     return 1;
 }
-TASK_DECL_3(uint32_t, exist_bit_rec, uint32_t, uint32_t, ProjectionMemo *);
-TASK_IMPL_3(uint32_t, exist_bit_rec, uint32_t, id, uint32_t, field, ProjectionMemo *, memo) {
+static uint32_t exist_bit_rec(uint32_t id, uint32_t field, ProjectionMemo *memo,
+                              WorkerP *__lace_worker, Task *__lace_dq_head) {
     if (node_field(id) > field) return id;
     uint64_t entry = memo->entries[projection_slot(memo, id)];
     if (entry) return (uint32_t)entry;
@@ -1226,18 +1371,22 @@ TASK_IMPL_3(uint32_t, exist_bit_rec, uint32_t, id, uint32_t, field, ProjectionMe
     uint32_t result;
     if (n->field == field) {
         result = n->edges[0].target;
-        if (n->count == 2) result = CALL(apply_rec, PNDD_OR, result, n->edges[1].target, 0);
+        if (n->count == 2) {
+            result = __lace_worker ? CALL(apply_rec, PNDD_OR, result, n->edges[1].target, 0)
+                                   : apply_bit_on_caller(PNDD_OR, result, n->edges[1].target);
+        }
     } else {
-        Edge edges[2];
+        uint32_t targets[2] = {0, 0};
+        uint64_t low = G->fields[n->field].bit_labels[0];
         int changed = 0;
         for (size_t i = 0; i < n->count; ++i) {
             Edge edge = n->edges[i];
-            uint32_t target = CALL(exist_bit_rec, edge.target, field, memo);
+            uint32_t target = exist_bit_rec(edge.target, field, memo, __lace_worker, __lace_dq_head);
             if (target == INVALID_ID) return INVALID_ID;
             changed |= target != edge.target;
-            edges[i] = (Edge){edge.label, target};
+            targets[edge.label != low] = target;
         }
-        result = changed ? make_node(n->field, edges, n->count) : id;
+        result = changed ? make_bit_node(n->field, targets[0], targets[1]) : id;
     }
     if (result == INVALID_ID) return INVALID_ID;
     if (memo->used >= memo->capacity / 2 && !projection_grow(memo)) return INVALID_ID;
@@ -1245,13 +1394,16 @@ TASK_IMPL_3(uint32_t, exist_bit_rec, uint32_t, id, uint32_t, field, ProjectionMe
     ++memo->used;
     return result;
 }
-TASK_DECL_2(uint32_t, exist_bit, uint32_t, uint32_t);
-TASK_IMPL_2(uint32_t, exist_bit, uint32_t, id, uint32_t, field) {
+static uint32_t project_bit(uint32_t id, uint32_t field, WorkerP *worker, Task *dq_head) {
     uint64_t small[PROJECTION_SMALL_CAPACITY] = {0};
     ProjectionMemo memo = {small, sizeof(small) / sizeof(*small), 0};
-    uint32_t result = CALL(exist_bit_rec, id, field, &memo);
+    uint32_t result = exist_bit_rec(id, field, &memo, worker, dq_head);
     if (memo.entries != small) deallocate(memo.entries);
     return result;
+}
+TASK_DECL_2(uint32_t, exist_bit, uint32_t, uint32_t);
+TASK_IMPL_2(uint32_t, exist_bit, uint32_t, id, uint32_t, field) {
+    return project_bit(id, field, __lace_worker, __lace_dq_head);
 }
 /* Sylvan may collect during any label allocation. The frame pauses all workers;
  * marking every allocated NDD preserves operation-cache and unpublished-child
@@ -1290,6 +1442,13 @@ static void mark_node(uint32_t id) {
     Node *n = node(id); if (!n || n->mark) return; n->mark = 1;
     for (size_t i = 0; i < n->count; ++i) mark_node(n->edges[i].target);
 }
+static void clear_marked_nodes(uint32_t id) {
+    if (id < 2) return;
+    Node *n = node(id);
+    if (!n->mark) return;
+    n->mark = 0;
+    for (size_t i = 0; i < n->count; ++i) clear_marked_nodes(n->edges[i].target);
+}
 static void mark_plain(uint64_t id, int bits) {
     if (id == 0 || (id == 1 && !bits)) return;
     Label *l = label(id); if (!l || l->mark) return; l->mark = 1;
@@ -1303,10 +1462,9 @@ VOID_TASK_IMPL_0(sweep_nodes) {
         atomic_fetch_add(&G->nodes_live, w->nodes_live); w->nodes_live = 0;
         atomic_fetch_add(&G->labels_live, w->labels_live); w->labels_live = 0;
         w->node_next = w->node_end = 0;
+        w->recycled_count = 0;
     }
     clear_operation_caches();
-    for (uint32_t i = 2; i < G->node_high; ++i) { Node *n = node(i); if (n) n->mark = 0; }
-    for (uint32_t i = 2; i < G->label_high; ++i) { Label *l = label(i); if (l) l->mark = 0; }
     for (uint32_t i = 2; i < G->node_high; ++i) { Node *n = node(i); if (n && n->refs) mark_node(i); }
     for (size_t f = 0; f < G->field_count; ++f) {
         Field *field = &G->fields[f];
@@ -1318,10 +1476,21 @@ VOID_TASK_IMPL_0(sweep_nodes) {
         memset(G->label_unique[s].buckets, 0, G->label_unique[s].size * sizeof(uint32_t)); G->label_unique[s].count = 0;
     }
     G->free_node_count = G->free_label_count = 0;
+    size_t dead_nodes = 0, dead_labels = 0;
     for (uint32_t i = 2; i < G->node_high; ++i) {
         Node *n = node(i);
-        if (n && !n->mark) { deallocate_node(n); atomic_store((_Atomic(Node *) *)&atomic_load(&G->node_blocks[i / BLOCK])[i % BLOCK], NULL); atomic_fetch_sub(&G->nodes_live, 1); n = NULL; }
+        if (n && !n->mark) {
+#ifdef PNDD_NODE_SLABS
+            if (n->count <= 1) recycle_node_cell(n); else
+#endif
+            deallocate(n);
+            atomic_store_explicit((_Atomic(Node *) *)&atomic_load(&G->node_blocks[i / BLOCK])[i % BLOCK],
+                                  NULL, memory_order_relaxed);
+            ++dead_nodes;
+            n = NULL;
+        }
         if (!n) { G->free_nodes[G->free_node_count++] = i; continue; }
+        n->mark = 0;
         Unique *u = &G->node_unique[n->hash % SHARDS]; size_t bucket = (n->hash / SHARDS) & (u->size - 1);
         n->next = u->buckets[bucket]; u->buckets[bucket] = i; ++u->count;
         pndd_backend mode = G->fields[n->field].spec.backend;
@@ -1329,11 +1498,14 @@ VOID_TASK_IMPL_0(sweep_nodes) {
     }
     for (uint32_t i = 2; i < G->label_high; ++i) {
         Label **block = atomic_load(&G->label_blocks[i / BLOCK]); Label *l = block[i % BLOCK];
-        if (l && !l->mark) { deallocate(l); block[i % BLOCK] = NULL; atomic_fetch_sub(&G->labels_live, 1); l = NULL; }
+        if (l && !l->mark) { deallocate(l); block[i % BLOCK] = NULL; ++dead_labels; l = NULL; }
         if (!l) { G->free_labels[G->free_label_count++] = i; continue; }
+        l->mark = 0;
         Unique *u = &G->label_unique[l->hash % SHARDS]; size_t bucket = (l->hash / SHARDS) & (u->size - 1);
         l->next = u->buckets[bucket]; u->buckets[bucket] = i; ++u->count;
     }
+    atomic_fetch_sub(&G->nodes_live, dead_nodes);
+    atomic_fetch_sub(&G->labels_live, dead_labels);
     atomic_fetch_add(&G->collections, 1); G->last_gc_bytes = atomic_load(&G->bytes);
 }
 VOID_TASK_DECL_0(collect_task);
@@ -1345,12 +1517,19 @@ VOID_TASK_IMPL_0(collect_task) {
 static int prepare_collect(void) {
     /* These are auxiliary memory, included in the memory budget. */
     G->allocation_limit = G->hard_limit;
-    uint32_t *nf = allocate((size_t)G->node_high * sizeof(uint32_t));
-    uint32_t *lf = allocate((size_t)G->label_high * sizeof(uint32_t));
+    uint32_t *nf = G->free_node_capacity < G->node_high
+                 ? allocate((size_t)G->node_high * sizeof(*nf)) : G->free_nodes;
+    uint32_t *lf = G->free_label_capacity < G->label_high
+                 ? allocate((size_t)G->label_high * sizeof(*lf)) : G->free_labels;
     G->allocation_limit = G->hard_limit * 4 / 5;
-    if (!nf || !lf) { deallocate(nf); deallocate(lf); return 0; }
-    deallocate(G->free_nodes); deallocate(G->free_labels);
-    G->free_nodes = nf; G->free_labels = lf; return 1;
+    if (!nf || !lf) {
+        if (nf != G->free_nodes) deallocate(nf);
+        if (lf != G->free_labels) deallocate(lf);
+        return 0;
+    }
+    if (nf != G->free_nodes) { deallocate(G->free_nodes); G->free_nodes = nf; G->free_node_capacity = G->node_high; }
+    if (lf != G->free_labels) { deallocate(G->free_labels); G->free_labels = lf; G->free_label_capacity = G->label_high; }
+    return 1;
 }
 static int collect_internal(void) {
     PROFILE_START;
@@ -1509,6 +1688,7 @@ VOID_TASK_IMPL_0(initialize_fields) {
                 for (uint32_t v = G->widths[mode]; v > field->start && value != PNDD_INVALID; --v)
                     value = make_label(f, v - 1, v - 1 == variable && positive ? 0 : value, v - 1 == variable && !positive ? 0 : value);
             } else value = make_label(f, variable, positive ? 0 : value, positive ? value : 0);
+            if (field->spec.width == 1) field->bit_labels[positive] = value;
             Edge edge = {value, 1}; field->literals[bit * 2 + positive] = make_node(f, &edge, 1); root_pop(&root);
         }
     }
@@ -1568,6 +1748,8 @@ pndd_engine *pndd_open(const pndd_config *requested, const pndd_field *fields, s
         if (G->widths[fields[i].backend] < fields[i].width) G->widths[fields[i].backend] = fields[i].width;
         if (fields[i].backend == PNDD_BCDD || fields[i].backend == PNDD_ZDD) G->sylvan = 1;
     }
+    G->caller_bit_ops = count <= CALLER_BIT_MAX_FIELDS && G->single_bit_fields && !G->sylvan && !G->widths[PNDD_BITSET]
+                       && (!c.ndd_parallel || c.task_threshold > 2);
     for (size_t i = 0; i < count; ++i) G->fields[i].start = reversed((uint32_t)i) ? 0 : G->widths[fields[i].backend] - fields[i].width;
     G->hard_limit = c.memory_bytes - (G->sylvan ? c.memory_bytes / 4 : 0);
     G->allocation_limit = G->hard_limit * 4 / 5;
@@ -1636,6 +1818,12 @@ pndd_handle pndd_value(pndd_engine *e, uint32_t field, uint64_t value) {
     pthread_mutex_unlock(&admission); return h;
 }
 static pndd_handle apply_admitted(pndd_op op, uint32_t a, uint32_t b) {
+    if (G->caller_bit_ops && op <= PNDD_DIFF) {
+        caller_scratch = 1;
+        uint32_t result = apply_bit_on_caller(op, a, b);
+        caller_scratch = 0;
+        return own(result);
+    }
     order_apply_pair(op, &a, &b);
     uint32_t terminal = apply_terminal(op, a, b);
     if (terminal != INVALID_ID) return own(terminal);
@@ -1654,6 +1842,55 @@ pndd_handle pndd_apply(pndd_engine *e, pndd_op op, pndd_handle a, pndd_handle b)
     }
     PROFILE_END(0); pthread_mutex_unlock(&admission); return h;
 }
+TASK_DECL_3(uint32_t, apply_ite, uint32_t, uint32_t, uint32_t);
+TASK_IMPL_3(uint32_t, apply_ite, uint32_t, condition, uint32_t, high, uint32_t, low) {
+    Node *selector = node(condition);
+    uint32_t field = selector->field;
+    if (selector->count == 1 && selector->edges[0].target == 1 &&
+        field < node_field(high) && field < node_field(low)) {
+        uint64_t positive = selector->edges[0].label;
+        uint64_t negative = labels(field, PNDD_DIFF, G->fields[field].universe, positive);
+        Edge edges[] = {{positive, high}, {negative, low}};
+        return make_node(field, edges, 2);
+    }
+    uint32_t yes = CALL(apply_rec, PNDD_AND, condition, high, 0);
+    uint32_t negated = CALL(apply_rec, PNDD_DIFF, 1, condition, 0);
+    uint32_t no = CALL(apply_rec, PNDD_AND, negated, low, 0);
+    return CALL(apply_rec, PNDD_OR, yes, no, 0);
+}
+pndd_handle pndd_ite(pndd_engine *e, pndd_handle condition, pndd_handle high, pndd_handle low) {
+    pthread_mutex_lock(&admission);
+    pndd_handle result = PNDD_INVALID;
+    if (begin(e)) {
+        uint32_t c = resolve(condition), h = resolve(high), l = resolve(low);
+        if (!atomic_load(&G->failure)) {
+            if (h == l || c == 1) result = own(h);
+            else if (!c) result = own(l);
+            else if (G->caller_bit_ops) {
+                caller_scratch = 1;
+                Node *selector = node(c);
+                uint32_t field = selector->field, id;
+                if (selector->count == 1 && selector->edges[0].target == 1 &&
+                    field < node_field(h) && field < node_field(l)) {
+                    int select_low = selector->edges[0].label == G->fields[field].bit_labels[0];
+                    id = make_bit_node(field, select_low ? h : l, select_low ? l : h);
+                } else {
+                    uint32_t yes = apply_bit_on_caller(PNDD_AND, c, h);
+                    uint32_t negated = apply_bit_on_caller(PNDD_DIFF, 1, c);
+                    uint32_t no = apply_bit_on_caller(PNDD_AND, negated, l);
+                    id = apply_bit_on_caller(PNDD_OR, yes, no);
+                }
+                caller_scratch = 0;
+                result = own(id);
+            } else {
+                atomic_fetch_add(&G->runs, 1);
+                result = own(RUN(apply_ite, c, h, l));
+            }
+        }
+    }
+    pthread_mutex_unlock(&admission);
+    return result;
+}
 pndd_handle pndd_not(pndd_engine *e, pndd_handle a) {
     pthread_mutex_lock(&admission); pndd_handle h = PNDD_INVALID;
     if (begin(e)) {
@@ -1671,7 +1908,13 @@ pndd_handle pndd_exist(pndd_engine *e, pndd_handle a, uint32_t field) {
             uint64_t cached;
             if (node_field(x) > field) h = own(x);
             else if (pndd_cache_get(0x10000 + field, x, 0, &cached)) h = own((uint32_t)cached);
-            else {
+            else if (G->caller_bit_ops) {
+                caller_scratch = 1;
+                uint32_t result = project_bit(x, field, NULL, NULL);
+                if (result != INVALID_ID) pndd_cache_put(0x10000 + field, x, 0, result);
+                caller_scratch = 0;
+                h = own(result);
+            } else {
                 atomic_fetch_add(&G->runs, 1);
                 if (G->single_bit_fields && (!G->config.ndd_parallel || G->config.task_threshold > 2)) {
                     uint32_t result = RUN(exist_bit, x, field);
@@ -2033,13 +2276,15 @@ int pndd_reachable(pndd_engine *e, const pndd_handle *roots, size_t root_count,
     pthread_mutex_lock(&admission); int ok = 0;
     PROFILE_START;
     if (begin(e)) {
-        for (uint32_t i = 2; i < G->node_high; ++i) { Node *n = node(i); if (n) n->mark = 0; }
         for (size_t i = 0; i < root_count; ++i) {
             uint32_t id = resolve(roots[i]); if (id != INVALID_ID) mark_node(id);
         }
         for (size_t i = 0; i < count; ++i) {
             uint32_t id = resolve(candidates[i]);
             mask[i] = id != INVALID_ID && (id < 2 || node(id)->mark);
+        }
+        for (size_t i = 0; i < root_count; ++i) {
+            uint32_t id = resolve(roots[i]); if (id != INVALID_ID) clear_marked_nodes(id);
         }
         ok = !atomic_load(&G->failure);
     }

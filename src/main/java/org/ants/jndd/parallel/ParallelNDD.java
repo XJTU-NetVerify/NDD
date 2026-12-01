@@ -107,6 +107,9 @@ public final class ParallelNDD implements AutoCloseable {
     public NDDNode and(NDDNode a, NDDNode b) { return apply(Operation.AND, a, b); }
     public NDDNode or(NDDNode a, NDDNode b) { return apply(Operation.OR, a, b); }
     public NDDNode diff(NDDNode a, NDDNode b) { return apply(Operation.DIFF, a, b); }
+    public synchronized NDDNode ite(NDDNode condition, NDDNode high, NDDNode low) {
+        return wrap(iteNative(nativeEngine, handle(condition), handle(high), handle(low)));
+    }
     public synchronized NDDNode not(NDDNode a) { return wrap(notNative(nativeEngine, handle(a))); }
     public synchronized NDDNode exist(NDDNode a, int field) {
         checkField(field); return wrap(existNative(nativeEngine, handle(a), field));
@@ -320,6 +323,7 @@ public final class ParallelNDD implements AutoCloseable {
     private static native long literalNative(long engine, int field, int bit, boolean positive);
     private static native long valueNative(long engine, int field, long value);
     private static native long applyNative(long engine, int op, long a, long b);
+    private static native long iteNative(long engine, long condition, long high, long low);
     private static native long notNative(long engine, long a);
     private static native long existNative(long engine, long a, int field);
     private static native long retainNative(long engine, long a);
