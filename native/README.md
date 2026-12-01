@@ -70,8 +70,9 @@ try (ParallelNDD e = new ParallelNDD(new ParallelNDDConfig(6),
 }
 ```
 
-Fields and bits are zero-based; bit 0 is most significant. BDD/BCDD/ZDD fields
-support widths 1–4096; BITSET remains limited to 1–7. `value` and `evaluate` use
+An engine supports up to 8,192 fields. Fields and bits are zero-based, with bit
+0 most significant. BDD/BCDD/ZDD fields support widths 1–4096 and BITSET
+supports 1–7. `value` and `evaluate` use
 unsigned long values, zero-extended when a field is wider than 64 bits. Construct
 arbitrary wide constraints with `literal`. Label variables are shared
 and right-aligned within each backend. ZDD universe is an explicit powerset,
@@ -105,11 +106,13 @@ an additional `reverseLabelOrder` boolean. Set it to `true` to use legacy
 LSB-first label order and its shared creation-number variable pool. Public bit
 indices remain MSB-first. The default remains `false`; historical N-Queens
 results use that default. Variable order changes diagram size and performance,
-so comparisons must record it. Cached scalar `apply` calls now return from the
-native admission path without another top-level Lace RUN; cache misses still
-enter Lace. A miss can therefore be counted both by admission and recursion.
+so comparisons must record it. Scalar apply, negation and existential
+abstraction can use terminal and cache results directly at admission. Other
+calls enter Lace. A cache miss can be counted both by admission and recursion.
 
-Adapters can use `snapshot` (owned targets and opaque field-condition roots),
+Adapters can use `nodeCount` for reachable outer nodes, including terminals.
+It preserves diagram allocation and collection counters. `snapshot` returns
+owned targets and opaque field-condition roots. Other methods include
 `reachable` (a mask over candidate roots), bounded `labelCubes`, and
 `minLabelCost`. Close every owned snapshot handle after use. BDD/BCDD cubes
 contain MSB-first bytes with `-1` for don't-care; ZDD/BITSET enumeration can
@@ -133,7 +136,11 @@ can lose precision; large domains can overflow to positive infinity.
   allocator locking. Cookies reject reclaimed handles and prior-engine nodes.
 - AND filters empty intersections before spawning child work. OR/DIFF compute
   local intersections and residual coverage, then normalize in the parent.
+  Apply uses two direct branches for a one-bit field when neither branch would
+  spawn. Two single edges carrying the same label recurse on their targets once.
   Existential abstraction recurses and performs deterministic child OR reduction.
+  When every field is one bit and the traversal uses no task splits, each call
+  memoizes all visited input nodes so shared descendants are processed once.
   Only actual task splits consume NDD fork depth: deep sequential paths can still
   expose parallel work. Bounded binary splits avoid unbounded pending tasks.
 - Labels use a checked recursive apply adapter: plain C BDD nodes have no

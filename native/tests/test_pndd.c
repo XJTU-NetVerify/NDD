@@ -23,6 +23,41 @@ static void many_fields_and_node_count(unsigned workers) {
     assert(pndd_release(e, root));
     assert(pndd_nodecount(e, root) == SIZE_MAX);
     pndd_release(e, reduced); pndd_release(e, a); pndd_release(e, b);
+    pndd_handle chain = pndd_literal(e, 4095, 0, 1);
+    for (unsigned i = 128; i > 0; --i) {
+        pndd_handle bit = pndd_literal(e, i - 1, 0, 1);
+        pndd_handle next = pndd_apply(e, PNDD_AND, bit, chain);
+        assert(pndd_release(e, bit));
+        assert(pndd_release(e, chain));
+        chain = next;
+    }
+    assert(pndd_nodecount(e, chain) == 130);
+    reduced = pndd_exist(e, chain, 4095);
+    assert(pndd_nodecount(e, reduced) == 129);
+    assert(pndd_release(e, reduced));
+    assert(pndd_release(e, chain));
+    pndd_close(e);
+}
+static void single_bit_apply(unsigned workers, pndd_backend backend) {
+    pndd_field fields[] = {{1, backend}, {1, backend}, {1, backend}};
+    pndd_config config = pndd_default_config();
+    config.workers = workers;
+    pndd_engine *e = pndd_open(&config, fields, 3);
+    assert(e);
+    pndd_handle x = pndd_literal(e, 0, 0, 1), y = pndd_literal(e, 1, 0, 1), z = pndd_literal(e, 2, 0, 1);
+    pndd_handle a = pndd_apply(e, PNDD_AND, x, y), b = pndd_apply(e, PNDD_AND, x, z);
+    pndd_handle u = pndd_apply(e, PNDD_OR, a, b);
+    pndd_handle d = pndd_apply(e, PNDD_DIFF, u, b);
+    pndd_handle exists = pndd_exist(e, u, 1);
+    assert(exists == x);
+    for (unsigned i = 0; i < 8; ++i) {
+        uint64_t v[] = {i & 1, (i >> 1) & 1, (i >> 2) & 1};
+        assert(pndd_evaluate(e, u, v, 3) == (v[0] && (v[1] || v[2])));
+        assert(pndd_evaluate(e, d, v, 3) == (v[0] && v[1] && !v[2]));
+    }
+    assert(pndd_satcount(e, u) == 3);
+    assert(pndd_collect(e));
+    assert(pndd_nodecount(e, u) == 4);
     pndd_close(e);
 }
 static int bool_op(int op, int a, int b) {
@@ -292,7 +327,10 @@ int main(int argc, char **argv) {
         exercise_cache_entries = (size_t)strtoull(argv[2], NULL, 10);
         assert(exercise_cache_entries && !(exercise_cache_entries & (exercise_cache_entries - 1)));
     }
-    for (int backend = 0; backend < 4; ++backend) exercise(workers, 0, (pndd_backend)backend);
+    for (int backend = 0; backend < 4; ++backend) {
+        exercise(workers, 0, (pndd_backend)backend);
+        single_bit_apply(workers, (pndd_backend)backend);
+    }
     exercise(workers, 1, PNDD_BDD);
     pndd_field invalid = {8, PNDD_BITSET}; assert(!pndd_open(NULL, &invalid, 1));
     const unsigned expected[] = {0, 1, 0, 0, 2, 10, 4, 40, 92};
