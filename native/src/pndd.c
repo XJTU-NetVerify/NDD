@@ -32,7 +32,6 @@ typedef struct {
 #define BLOCK 1024
 #define BLOCKS 65536
 #define INVALID_ID UINT32_MAX
-#define MAX_FIELDS 256
 #define LABEL_BITS UINT32_MAX
 #define LOCAL_CACHE_ENTRIES 16384
 
@@ -116,7 +115,7 @@ typedef struct { _Alignas(64) uint64_t hits, misses, nodes_live, nodes_created, 
 struct pndd_engine {
     pndd_config config;
     size_t field_count;
-    Field fields[MAX_FIELDS];
+    Field fields[PNDD_MAX_FIELDS];
     uint32_t widths[4];
     int sylvan, pending_gc;
     _Atomic(Node **) node_blocks[BLOCKS];
@@ -401,7 +400,7 @@ static void parallel_profile_dump(void) {
 static uint64_t cache_hash(uint32_t key, uint64_t a, uint64_t b) { return mix(a ^ mix(b) ^ ((uint64_t)key << 32)); }
 static int cache_is_ndd(uint32_t key) {
     return (key >= 1 && key <= PNDD_NOR + 1) ||
-           (key >= 0x10000 && key < 0x10000 + MAX_FIELDS) || key == 0x40000;
+           (key >= 0x10000 && key < 0x10000 + PNDD_MAX_FIELDS) || key == 0x40000;
 }
 static void clear_operation_caches(void) {
     /* Both GC callers have stopped all workers before recycling handles. */
@@ -1426,7 +1425,7 @@ pndd_engine *pndd_open(const pndd_config *requested, const pndd_field *fields, s
     pthread_mutex_lock(&admission);
     pndd_config c = requested ? *requested : pndd_default_config();
     if (G) { open_error = "Only one active native engine is supported"; pthread_mutex_unlock(&admission); return NULL; }
-    if (!fields || !count || count > MAX_FIELDS || !c.workers || c.workers > 256 || c.memory_bytes < 4u * 1024 * 1024 ||
+    if (!fields || !count || count > PNDD_MAX_FIELDS || !c.workers || c.workers > 256 || c.memory_bytes < 4u * 1024 * 1024 ||
         !c.cache_entries || c.cache_entries > SIZE_MAX / sizeof(Cache) || (c.cache_entries & (c.cache_entries - 1)) || !c.task_threshold || !c.chunk_size || c.spawn_depth > 32) {
         open_error = "Invalid engine configuration"; pthread_mutex_unlock(&admission); return NULL;
     }
@@ -1556,6 +1555,30 @@ double pndd_satcount(pndd_engine *e, pndd_handle a) {
     PROFILE_START;
     if (begin(e)) result = satcount_internal(resolve(a));
     PROFILE_END(1); pthread_mutex_unlock(&admission); return result;
+}
+/* Admission excludes GC and other traversals. Bit zero belongs to the collector. */
+static size_t visit_nodes(uint32_t id, int clear) {
+    Node *n = node(id);
+    int visited = (n->mark & 2) != 0;
+    if (visited != clear) return 0;
+    n->mark ^= 2;
+    size_t count = 1;
+    for (size_t i = 0; i < n->count; ++i) count += visit_nodes(n->edges[i].target, clear);
+    return count;
+}
+size_t pndd_nodecount(pndd_engine *e, pndd_handle h) {
+    pthread_mutex_lock(&admission);
+    size_t count = SIZE_MAX;
+    if (e && e == G) {
+        reset_failure();
+        uint32_t id = resolve(h);
+        if (id != INVALID_ID) {
+            count = visit_nodes(id, 0);
+            visit_nodes(id, 1);
+        }
+    } else open_error = "Closed or foreign engine";
+    pthread_mutex_unlock(&admission);
+    return count;
 }
 int pndd_evaluate(pndd_engine *e, pndd_handle a, const uint64_t *values, size_t count) {
     pthread_mutex_lock(&admission); int result = -1;

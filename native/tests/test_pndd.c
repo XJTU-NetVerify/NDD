@@ -6,6 +6,25 @@
 static unsigned rng = 7;
 static size_t exercise_cache_entries = 4096;
 static unsigned random_u(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
+static void many_fields_and_node_count(unsigned workers) {
+    pndd_field fields[4096];
+    for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); ++i) fields[i] = (pndd_field){1, PNDD_BDD};
+    pndd_config config = pndd_default_config();
+    config.workers = workers;
+    pndd_engine *e = pndd_open(&config, fields, sizeof(fields) / sizeof(*fields));
+    assert(e);
+    pndd_handle a = pndd_literal(e, 0, 0, 1), b = pndd_literal(e, 4095, 0, 1);
+    pndd_handle root = pndd_apply(e, PNDD_OR, a, b);
+    assert(pndd_nodecount(e, root) == 3);
+    assert(pndd_collect(e));
+    assert(pndd_nodecount(e, root) == 3);
+    pndd_handle reduced = pndd_exist(e, root, 4095);
+    assert(pndd_nodecount(e, reduced) == 1);
+    assert(pndd_release(e, root));
+    assert(pndd_nodecount(e, root) == SIZE_MAX);
+    pndd_release(e, reduced); pndd_release(e, a); pndd_release(e, b);
+    pndd_close(e);
+}
 static int bool_op(int op, int a, int b) {
     switch (op) { case PNDD_AND: return a && b; case PNDD_OR: return a || b; case PNDD_DIFF: return a && !b; case PNDD_XOR: return a != b; case PNDD_IMP: return !a || b; case PNDD_EQUIV: return a == b; case PNDD_NAND: return !(a && b); default: return !(a || b); }
 }
@@ -287,6 +306,7 @@ int main(int argc, char **argv) {
     pressure(workers, PNDD_BCDD); pressure(workers, PNDD_ZDD); memory_failure(workers);
     label_exhaustion(workers, PNDD_BCDD); label_exhaustion(workers, PNDD_ZDD); single_entry_gc(workers); enormous_domain(workers);
     wide_fields_and_inspection(workers);
+    many_fields_and_node_count(workers);
     printf("all four backends, mixed fields, GC, batch, N-Queens: %u workers OK\n", workers);
     return 0;
 }

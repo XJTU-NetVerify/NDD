@@ -14,13 +14,20 @@ static void oom(JNIEnv *env) { jclass cls = (*env)->FindClass(env, "java/lang/Ou
 static jlong checked(JNIEnv *env, pndd_engine *e, pndd_handle h) { if (h == PNDD_INVALID) error(env, e); return (jlong)h; }
 JNIEXPORT jlong JNICALL FN(openNative)(JNIEnv *env, jclass cls, jintArray widths, jintArray backends, jint workers, jlong memory, jint cache, jint threshold, jint chunk, jint depth, jint flags, jint gc) {
     (void)cls; jsize count = (*env)->GetArrayLength(env, widths);
-    if (count < 1 || count > 256 || (*env)->GetArrayLength(env, backends) != count) return 0;
-    jint w[256], b[256]; pndd_field fields[256];
-    (*env)->GetIntArrayRegion(env, widths, 0, count, w); (*env)->GetIntArrayRegion(env, backends, 0, count, b);
-    if ((*env)->ExceptionCheck(env)) return 0;
+    if (count < 1 || count > PNDD_MAX_FIELDS || (*env)->GetArrayLength(env, backends) != count) return 0;
+    pndd_field *fields = malloc((size_t)count * sizeof(*fields));
+    jint *w = malloc((size_t)count * 2 * sizeof(*w));
+    if (!fields || !w) { free(fields); free(w); oom(env); return 0; }
+    jint *b = w + count;
+    (*env)->GetIntArrayRegion(env, widths, 0, count, w);
+    if (!(*env)->ExceptionCheck(env)) (*env)->GetIntArrayRegion(env, backends, 0, count, b);
+    if ((*env)->ExceptionCheck(env)) { free(fields); free(w); return 0; }
     for (jsize i = 0; i < count; ++i) fields[i] = (pndd_field){(uint32_t)w[i], (pndd_backend)b[i]};
+    free(w);
     pndd_config c = {(uint32_t)workers, (uint32_t)threshold, (uint32_t)chunk, (uint32_t)depth, flags & 1, flags & 2, flags & 4, (size_t)memory, (size_t)cache, (uint32_t)gc, flags & 8};
-    pndd_engine *e = pndd_open(&c, fields, (size_t)count); if (!e) error(env, NULL); return (jlong)(uintptr_t)e;
+    pndd_engine *e = pndd_open(&c, fields, (size_t)count); free(fields);
+    if (!e) error(env, NULL);
+    return (jlong)(uintptr_t)e;
 }
 JNIEXPORT void JNICALL FN(closeNative)(JNIEnv *env, jclass cls, jlong e) { (void)env; (void)cls; pndd_close(engine(e)); }
 JNIEXPORT jlong JNICALL FN(constantNative)(JNIEnv *env, jclass cls, jlong e, jboolean value) { (void)cls; return checked(env, engine(e), pndd_constant(engine(e), value)); }
@@ -32,6 +39,12 @@ JNIEXPORT jlong JNICALL FN(existNative)(JNIEnv *env, jclass cls, jlong e, jlong 
 JNIEXPORT jlong JNICALL FN(retainNative)(JNIEnv *env, jclass cls, jlong e, jlong a) { (void)cls; return checked(env, engine(e), pndd_retain(engine(e), (uint64_t)a)); }
 JNIEXPORT void JNICALL FN(releaseNative)(JNIEnv *env, jclass cls, jlong e, jlong a) { (void)cls; if (!pndd_release(engine(e), (uint64_t)a)) error(env, engine(e)); }
 JNIEXPORT jdouble JNICALL FN(countNative)(JNIEnv *env, jclass cls, jlong e, jlong a) { (void)cls; double result = pndd_satcount(engine(e), (uint64_t)a); if (isnan(result)) error(env, engine(e)); return result; }
+JNIEXPORT jlong JNICALL FN(nodeCountNative)(JNIEnv *env, jclass cls, jlong e, jlong a) {
+    (void)cls;
+    size_t count = pndd_nodecount(engine(e), (uint64_t)a);
+    if (count == SIZE_MAX) { error(env, engine(e)); return 0; }
+    return (jlong)count;
+}
 static uint64_t *copy(JNIEnv *env, jlongArray array, jsize *count) {
     *count = (*env)->GetArrayLength(env, array);
     uint64_t *values = malloc(*count ? (size_t)*count * sizeof(uint64_t) : 1);

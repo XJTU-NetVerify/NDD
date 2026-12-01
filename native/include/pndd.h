@@ -8,6 +8,7 @@ extern "C" {
 typedef struct pndd_engine pndd_engine;
 typedef uint64_t pndd_handle;
 #define PNDD_INVALID UINT64_MAX
+#define PNDD_MAX_FIELDS 8192
 typedef enum { PNDD_BDD, PNDD_BCDD, PNDD_ZDD, PNDD_BITSET } pndd_backend;
 typedef enum { PNDD_AND, PNDD_OR, PNDD_DIFF, PNDD_XOR, PNDD_IMP,
                PNDD_EQUIV, PNDD_NAND, PNDD_NOR } pndd_op;
@@ -40,6 +41,9 @@ pndd_handle pndd_exist(pndd_engine *, pndd_handle, uint32_t field);
 pndd_handle pndd_retain(pndd_engine *, pndd_handle);
 int pndd_release(pndd_engine *, pndd_handle);
 double pndd_satcount(pndd_engine *, pndd_handle);
+/* Reachable outer nodes, including terminals, or SIZE_MAX on error.
+ * This query does not allocate diagram nodes or trigger collection. */
+size_t pndd_nodecount(pndd_engine *, pndd_handle);
 int pndd_evaluate(pndd_engine *, pndd_handle, const uint64_t *, size_t);
 int pndd_apply_batch(pndd_engine *, pndd_op, const pndd_handle *,
                      const pndd_handle *, size_t, pndd_handle *);

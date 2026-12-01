@@ -7,6 +7,7 @@ import java.util.Objects;
  * One native engine may be active at a time. Public calls serialize admission;
  * applyBatch and tree reductions expose application-level parallel work. */
 public final class ParallelNDD implements AutoCloseable {
+    private static final int MAX_FIELDS = 8192;
     public enum Backend { BDD, BCDD, ZDD, BITSET }
     public enum Operation { AND, OR, DIFF, XOR, IMP, EQUIV, NAND, NOR }
     public enum Reduction { LEFT_FOLD, BALANCED_TREE }
@@ -48,8 +49,8 @@ public final class ParallelNDD implements AutoCloseable {
     public ParallelNDD(ParallelNDDConfig config, Field... fields) {
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(fields, "fields");
-        if (fields.length < 1 || fields.length > 256)
-            throw new IllegalArgumentException("An engine needs 1..256 fields");
+        if (fields.length < 1 || fields.length > MAX_FIELDS)
+            throw new IllegalArgumentException("An engine needs 1.." + MAX_FIELDS + " fields");
         this.fields = fields.clone();
         int[] widths = new int[fields.length], backends = new int[fields.length];
         for (int i = 0; i < fields.length; ++i) {
@@ -111,6 +112,8 @@ public final class ParallelNDD implements AutoCloseable {
         checkField(field); return wrap(existNative(nativeEngine, handle(a), field));
     }
     public synchronized double satCount(NDDNode a) { return countNative(nativeEngine, handle(a)); }
+    /** Counts reachable outer nodes, including reachable terminals. */
+    public synchronized long nodeCount(NDDNode a) { return nodeCountNative(nativeEngine, handle(a)); }
     public synchronized boolean evaluate(NDDNode a, long... values) {
         Objects.requireNonNull(values, "values");
         if (values.length != fields.length) throw new IllegalArgumentException("One value per field required");
@@ -322,6 +325,7 @@ public final class ParallelNDD implements AutoCloseable {
     private static native long retainNative(long engine, long a);
     private static native void releaseNative(long engine, long a);
     private static native double countNative(long engine, long a);
+    private static native long nodeCountNative(long engine, long a);
     private static native boolean evaluateNative(long engine, long a, long[] values);
     private static native long[] batchNative(long engine, int op, long[] a, long[] b);
     private static native long reduceNative(long engine, int op, long[] values, boolean tree);
