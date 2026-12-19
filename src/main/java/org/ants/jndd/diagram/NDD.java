@@ -28,6 +28,7 @@ import org.ants.jndd.utils.DecomposeBDD;
 import org.ants.jndd.bdd.ComplementedBDD;
 
 import jdd.bdd.BDD;
+import jdd.bdd.Permutation;
 import jdd.zdd.ZDD;
 
 public class NDD {
@@ -412,6 +413,11 @@ public class NDD {
             }
         }
 
+        for (int f = 0; f <= fieldNum; f++) nodeTable.declareField();
+        initializeFieldVariables();
+    }
+
+    private static void initializeFieldVariables() {
         // Assign shared variables to each field using right-alignment: a width-w field uses the
         // suffix [maxWidth-w, maxWidth) of its backend's variable pool.
         for (int f = 0; f < pendingFieldBitNums.size(); f++) {
@@ -420,8 +426,6 @@ public class NDD {
             BackendContext context = backendContexts[mode.ordinal()];
             LabelBackend backend = context.backend;
             int offset = context.maxWidth - bitNum;
-
-            nodeTable.declareField();
 
             int[] bddVars = new int[bitNum];
             int[] bddNotVars = new int[bitNum];
@@ -469,6 +473,153 @@ public class NDD {
         }
     }
 
+    /**
+     * Concatenate two consecutive, zero-based fields in the ordinary BDD backend.
+     * Supply every root to keep. Success invalidates all old NDD handles and transfers
+     * ownership to the returned array, with one reference per entry, in input order.
+     * The input array is not modified. Call only between NDD operations.
+     */
+    public static int[] mergeAdjacentFields(int[] roots, int left, int right) {
+        validateMergeRoots(roots);
+        if (left < 0 || left >= fieldNum || right != left + 1) {
+            throw new IllegalArgumentException("Expected adjacent fields (left, left + 1) within the layout");
+        }
+        return new FieldMerge(left, 1).apply(roots);
+    }
+
+    /**
+     * Fold (0,1), (2,3), ... in one traversal. An unpaired last field is preserved.
+     * Requires at least two fields. Root ownership is the same as for
+     * {@link #mergeAdjacentFields(int[], int, int)}.
+     */
+    public static int[] mergeAllAdjacentFields(int[] roots) {
+        validateMergeRoots(roots);
+        if (fieldNum < 1) throw new IllegalStateException("At least two fields are required");
+        return new FieldMerge(0, (fieldNum + 1) / 2).apply(roots);
+    }
+
+    private static void validateMergeRoots(int[] roots) {
+        if (!fieldsGenerated) throw new IllegalStateException("Call generateFields() before merging");
+        ensureBooleanBddMode("Field merging");
+        if (roots == null || roots.length == 0) throw new IllegalArgumentException("Supply roots to keep");
+        for (int root : roots) {
+            if (!nodeTable.isLive(root)) throw new IllegalArgumentException("Invalid NDD root: " + root);
+        }
+    }
+
+    /** Keep each pair's right slot until the old graph has been swept, then compact field IDs. */
+    private static final class FieldMerge {
+        final int lastLeft;
+        final int[] newField = new int[fieldNum + 1];
+        final ArrayList<Integer> widths = new ArrayList<>();
+        final Permutation[] shift = new Permutation[fieldNum + 1];
+        final IntIntMap memo = new IntIntMap(1024);
+
+        FieldMerge(int firstLeft, int pairCount) {
+            lastLeft = firstLeft + 2 * (pairCount - 1);
+            BackendContext context = backendContexts[LabelMode.BDD.ordinal()];
+            int maxWidth = context.maxWidth;
+            for (int f = 0; f <= fieldNum; f++) {
+                int width = pendingFieldBitNums.get(f);
+                if (f >= firstLeft && f <= lastLeft) {
+                    newField[f] = -1;
+                    f++;
+                    width = Math.addExact(width, pendingFieldBitNums.get(f));
+                }
+                newField[f] = widths.size();
+                widths.add(width);
+                maxWidth = Math.max(maxWidth, width);
+            }
+
+            // Existing variables keep their IDs. Only the high bits of wider fields are new.
+            int extra = maxWidth - context.maxWidth;
+            if (extra > 0) {
+                int[] vars = new int[maxWidth];
+                System.arraycopy(context.sharedVars, 0, vars, extra, context.maxWidth);
+                for (int i = extra - 1; i >= 0; i--) {
+                    vars[i] = context.backend.ref(context.backend.createVariableLabel());
+                }
+                context.sharedVars = vars;
+                context.maxWidth = maxWidth;
+            }
+            for (int left = firstLeft; left <= lastLeft; left += 2) {
+                int end = maxWidth - pendingFieldBitNums.get(left + 1);
+                int[] from = bddVarsPerField.get(left);
+                shift[left] = bddEngine.createPermutation(from,
+                        Arrays.copyOfRange(context.sharedVars, end - from.length, end));
+            }
+        }
+
+        int[] apply(int[] roots) {
+            int[] result = new int[roots.length];
+            temporarilyProtect.clear();
+            for (int root : roots) temporarilyProtect.add(root);
+            try {
+                for (int i = 0; i < roots.length; i++) result[i] = fold(roots[i]);
+            } finally {
+                temporarilyProtect.clear();
+            }
+            nodeTable.retainMergedRoots(result, newField);
+            clearCaches();
+
+            pendingFieldBitNums = widths;
+            fieldNum = widths.size() - 1;
+            pendingFieldModes.subList(widths.size(), pendingFieldModes.size()).clear();
+            fieldBackends.subList(widths.size(), fieldBackends.size()).clear();
+            fieldModeArray = pendingFieldModes.toArray(new LabelMode[0]);
+            fieldBackendArray = fieldBackends.toArray(new LabelBackend[0]);
+            fieldUniverseLabels.clear();
+            maxVariablePerField.clear();
+            satCountDiv.clear();
+            bddVarsPerField.clear();
+            bddNotVarsPerField.clear();
+            nddVarsPerField.clear();
+            nddNotVarsPerField.clear();
+            initializeFieldVariables();
+            return result;
+        }
+
+        private int fold(int node) {
+            int field = getField(node);
+            if (field > lastLeft) return node; // Includes terminals and the entire unchanged suffix.
+            int cached = memo.get(node);
+            if (cached != 0) return cached - 1;
+            int dest = shift[field] == null ? field : field + 1;
+            int frame = stackTop;
+            int result;
+            try {
+                for (int i = 0; i < getEdgeCount(node); i++) {
+                    int child = fold(getEdgeTarget(node, i));
+                    int label = getEdgeLabel(node, i);
+                    if (shift[field] != null) label = bddEngine.replace(label, shift[field]);
+                    if (getField(child) != dest) {
+                        // A skipped right field leaves all of its bits unconstrained.
+                        edgeCollect(frame, dest, child, bddEngine.ref(label));
+                        continue;
+                    }
+                    // Collapse the two tests into one. edgeFlush ORs paths to the same target.
+                    bddEngine.ref(label);
+                    try {
+                        for (int j = 0; j < getEdgeCount(child); j++) {
+                            int both = bddEngine.and(label, getEdgeLabel(child, j));
+                            if (both != FALSE) {
+                                edgeCollect(frame, dest, getEdgeTarget(child, j), bddEngine.ref(both));
+                            }
+                        }
+                    } finally {
+                        bddEngine.deref(label);
+                    }
+                }
+                result = edgeFlush(frame, dest);
+            } finally {
+                edgeDiscard(frame, dest);
+            }
+            temporarilyProtect.add(result);
+            memo.put(node, result + 1);
+            return result;
+        }
+    }
+
     /** @return Terminal node id for TRUE. */
     public static int getTrue() { return TRUE; }
     /** @return Terminal node id for FALSE. */
@@ -480,7 +631,7 @@ public class NDD {
     /** @return Whether the node is a terminal (TRUE or FALSE). */
     public static boolean isTerminal(int node) { return node <= 1; }
 
-    /** @return Number of declared fields. */
+    /** @return Highest zero-based field index, or -1 if no fields are declared. */
     public static int getFieldNum() { return fieldNum; }
 
     /** @return The field index of a node. */
@@ -1586,6 +1737,8 @@ public class NDD {
      */
     public static void gc() {
         if (nodeTable != null) {
+            // Explicit collection runs between operations, after their temporary roots expire.
+            temporarilyProtect.clear();
             nodeTable.gc();
             nodeTable.compactEdgesAtSafePoint();
             clearCaches();
@@ -2006,6 +2159,7 @@ public class NDD {
             int hash = hashUnary(a);
             if (gen[hash] == generation && op1[hash] == a) {
                 result = res[hash];
+                temporarilyProtect.add(result);
                 return true;
             }
             hashValue = hash;
@@ -2020,6 +2174,8 @@ public class NDD {
                 int ob = op2[hash];
                 if ((oa == a && ob == b) || (oa == b && ob == a)) {
                     result = res[hash];
+                    // A hit can be a pending edge target when a later allocation triggers GC.
+                    temporarilyProtect.add(result);
                     return true;
                 }
             }
@@ -2032,6 +2188,7 @@ public class NDD {
             int hash = hashOrderedBinary(a, b);
             if (gen[hash] == generation && op1[hash] == a && op2[hash] == b) {
                 result = res[hash];
+                temporarilyProtect.add(result);
                 return true;
             }
             hashValue = hash;
@@ -2597,8 +2754,6 @@ public class NDD {
     // NOTE: toZero() / toZeroRec() ported from SRE-Benchmark are omitted here because they
     // depend on bddEngine.toOne() which is not available in the jdd-111 JAR.
 
-    private static final HashMap<Long, Integer> atMostKCache = new HashMap<>();
-
     /**
      * Encode "at most k failures" constraint across fields as an NDD.
      *
@@ -2614,10 +2769,18 @@ public class NDD {
         for (int field = startField; field <= endField; field++) {
             ensureFieldMode(field, LabelMode.BDD, "encodeAtMostKFailureVarsSorted");
         }
-        return encodeAtMostKFailureVarsSortedRec(bdd, vars, endField, startField, k);
+        // Field numbers can denote different variables after a merge. Keep these
+        // label references only for the duration of this encoding.
+        HashMap<Long, Integer> atMostKCache = new HashMap<>();
+        try {
+            return encodeAtMostKFailureVarsSortedRec(bdd, vars, endField, startField, k, atMostKCache);
+        } finally {
+            for (int label : atMostKCache.values()) bdd.deref(label);
+        }
     }
 
-    private static int encodeAtMostKFailureVarsSortedRec(BDD bdd, int[] vars, int endField, int currField, int k) {
+    private static int encodeAtMostKFailureVarsSortedRec(BDD bdd, int[] vars, int endField, int currField,
+                                                       int k, HashMap<Long, Integer> atMostKCache) {
         if (currField > endField) return getTrue();
 
         int startIdx = getFieldStartIndex(currField);
@@ -2635,7 +2798,7 @@ public class NDD {
             if (cachedPred == null) {
                 atMostKCache.put(cacheKey, pred);
             }
-            int next = encodeAtMostKFailureVarsSortedRec(bdd, vars, endField, currField + 1, k - i);
+            int next = encodeAtMostKFailureVarsSortedRec(bdd, vars, endField, currField + 1, k - i, atMostKCache);
             int nextPred = map.get(next);
             bdd.ref(pred);
             int t = bdd.ref(bdd.or(pred, nextPred));
@@ -2645,9 +2808,8 @@ public class NDD {
         }
 
         int frameStart = stackTop;
-        map.forEach((target, label) -> {
-            edgeCollect(frameStart, currField, target, refLabel(currField, label));
-        });
+        // Transfer the reference held by the map to the edge stack.
+        map.forEach((target, label) -> edgeCollect(frameStart, currField, target, label));
         return edgeFlush(frameStart, currField);
     }
 

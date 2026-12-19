@@ -26,6 +26,7 @@ The reason is that, due to the **locality** of field-based matching semantics, N
 
 ## Features
 
+- [**Adjacent field merging**](#merging-adjacent-fields) lets the caller combine one pair or all disjoint neighboring pairs during a computation with ordinary BDD labels.
 - **Far fewer nodes than BDD**: by branching on whole fields and sharing label decision diagrams across fields, NDD can use far fewer nodes than BDD for field-structured problems, such as network verification, due to field locality. For example, on N-Queens with N=13, NDD creates about 14.6× fewer nodes than BDD libraries (see [Benchmark](#benchmark)). This reduces memory use (see the [NSDI paper](https://www.usenix.org/system/files/nsdi25-li-zechun.pdf) and the [network verification results](content/Results-SRE.md)).
 - **Faster than BDD**: with fewer nodes to build and visit, operations do less work. On N-Queens with N=13, single-threaded NDD takes 27.2 s, about 8× faster than CUDD (224.4 s) and JDD (219.0 s), 3.1× faster than the fastest single-threaded BDD library in the [Benchmark](#benchmark) (DecisionDiagrams with CBDDNode, 83.6 s), and on par with JSylvan running on 48 threads (28.7 s).
 - **Multiple label backends**: edge labels can be encoded as BDD, complemented-edge BDD (BCDD), ZDD, or BITSET (for fields of at most 7 bits). Backends can be mixed, with each field using its own backend (see [Design Notes](content/Design-Notes.md)).
@@ -138,6 +139,63 @@ dot -Tpng hadamard-ndd.dot -o hadamard-ndd.png
 
 The NDD drawing shows the NDD nodes, with each edge marked by its label id (such as `#6`), next to
 the label BDDs, which all fields share and which are drawn once.
+
+## Merging adjacent fields
+
+Call either method **between operations**, after `NDD.generateFields()`, with at least two
+fields. Every field must use `NDD.LabelMode.BDD` (the default). The caller decides when
+to merge. The library never schedules a merge automatically.
+
+| Method | Effect on the current layout |
+| --- | --- |
+| `NDD.mergeAdjacentFields(roots, left, right)` | Joins one pair. Indices start at zero and `right` must equal `left + 1`. |
+| `NDD.mergeAllAdjacentFields(roots)` | Joins (0, 1), (2, 3), … in one traversal. An unpaired last field stays intact. |
+
+Each pair becomes one field with the left bits first, followed by the right bits.
+For example, joining a 2-bit field `10` and a 3-bit field `011` gives `10011`.
+The library updates field indices and variable mappings. Read literals again with
+`getVar` or `getNotVar` using the new indices. You can continue computing and merge again.
+
+**Pass all roots you want to keep** in one nonempty `int[]`. A merge replaces the
+layout for the entire NDD manager. On success, the returned array contains one owned
+reference per entry in the same order, including duplicates. The input array is
+unchanged, but **all old NDD handles expire**, even if previously retained with
+`NDD.ref`. Replace stored handles with the returned ones. Do not dereference old handles.
+Unreachable nodes are collected and shared subgraphs can be reused. Release each
+returned entry once with `NDD.deref` when finished, unless a later merge consumes it.
+
+Save this example as `MergeFields.java` in the root of this checkout.
+
+```java
+import org.ants.jndd.diagram.NDD;
+
+public class MergeFields {
+    public static void main(String[] args) {
+        NDD.initNDD(10_000, 10_000, 1_000);
+        for (int width : new int[]{2, 1, 2, 1, 2}) NDD.declareField(width);
+        NDD.generateFields();
+
+        int a = NDD.ref(NDD.and(NDD.getVar(1, 0), NDD.getNotVar(2, 1)));
+        int b = NDD.ref(NDD.or(NDD.getVar(0, 0), NDD.getVar(4, 1)));
+        int[] roots = NDD.mergeAdjacentFields(new int[]{a, b}, 1, 2);
+        // Widths are now [2, 3, 1, 2]. The old bit (2, 1) is now (1, 2).
+        roots[0] = NDD.andTo(roots[0], NDD.getVar(2, 0));
+
+        roots = NDD.mergeAllAdjacentFields(roots);  // Widths are now [5, 3].
+        System.out.println(NDD.satCount(roots[0])); // 32.0
+        System.out.println(NDD.satCount(roots[1])); // 192.0
+        for (int root : roots) NDD.deref(root);
+        NDD.gc();
+    }
+}
+```
+
+Build the JAR from this checkout and run the example with JDK 11 or later.
+
+```bash
+mvn package
+java -cp target/ndd-1.0.1-jar-with-dependencies.jar MergeFields.java
+```
 
 ## Benchmark
 
