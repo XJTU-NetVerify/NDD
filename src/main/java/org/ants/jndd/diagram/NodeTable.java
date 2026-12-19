@@ -231,6 +231,42 @@ public class NodeTable {
         nodeTable.add(new UniqueTable(4096));
     }
 
+    boolean isLive(int id) {
+        return id >= 0 && id < nextNodeId && nodeAlive[id];
+    }
+
+    /**
+     * Replace all client references with the new root set. Recount incoming edges before
+     * sweeping, since an old subgraph may still be shared by the new graph. Fixed literals
+     * in surviving fields remain valid (they form the suffix of any widened field).
+     */
+    void retainMergedRoots(int[] roots, int[] newField) {
+        for (int id = 2; id < nextNodeId; id++) {
+            if (!nodeAlive[id]) continue;
+            if (refCount[id] != Integer.MAX_VALUE || newField[nodeField[id]] < 0) {
+                refCount[id] = 0;
+            }
+        }
+        for (int id = 2; id < nextNodeId; id++) {
+            if (!nodeAlive[id]) continue;
+            int start = getEdgeStart(id);
+            for (int i = 0; i < nodeEdgeCount[id]; i++) ref(edgeTarget[start + i]);
+        }
+        for (int root : roots) ref(root);
+        gc();
+        compactEdgesAtSafePoint();
+
+        // Unique tables hash only targets and labels, so moving a whole table is sufficient.
+        int count = 0;
+        for (int f = 0; f < newField.length; f++) {
+            if (newField[f] >= 0) nodeTable.set(count++, nodeTable.get(f));
+        }
+        nodeTable.subList(count, nodeTable.size()).clear();
+        for (int id = 2; id < nextNodeId; id++) {
+            if (nodeAlive[id]) nodeField[id] = newField[nodeField[id]];
+        }
+    }
+
     /**
      * Get the number of stored nodes (excluding freed slots).
      *
